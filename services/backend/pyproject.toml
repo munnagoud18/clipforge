@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=69.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "clipforge-backend"
+version = "1.0.0"
+description = "ClipForge FastAPI backend and Celery AI/media processing workers"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "pydantic>=2.9.0",
+    "pydantic-settings>=2.6.0",
+    "sqlalchemy>=2.0.35",
+    "alembic>=1.13.3",
+    "psycopg[binary]>=3.2.3",
+    "redis>=5.2.0",
+    "celery>=5.4.0",
+    "boto3>=1.35.0",
+    "yt-dlp>=2024.11.18",
+    "faster-whisper>=1.1.0",
+    "scenedetect[opencv]>=0.6.4",
+    "opencv-python-headless>=4.10.0.84",
+    "mediapipe>=0.10.18",
+    "numpy>=1.26.4,<2.1.0",
+    "openai>=1.55.0",
+    "anthropic>=0.39.0",
+    "httpx>=0.27.2",
+    "PyJWT>=2.9.0",
+    "passlib[bcrypt]>=1.7.4",
+    "bcrypt>=4.0.1,<4.3.0",
+    "stripe>=11.2.0",
+    "sentry-sdk[fastapi,celery]>=2.18.0",
+    "python-multipart>=0.0.17",
+    "tenacity>=9.0.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["app*"]
