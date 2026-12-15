@@ -1,4 +1,4 @@
-import { getSession } from "next-auth/react";
+import { getSession, signOut } from "next-auth/react";
 import type {
   ClipItem,
   ProjectDetail,
@@ -33,6 +33,9 @@ async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
   });
 
   if (!res.ok) {
+    if (res.status === 401 && typeof window !== "undefined") {
+      await signOut({ callbackUrl: "/login" });
+    }
     let msg = `Request failed (${res.status})`;
     try {
       const errBody = await res.json();
