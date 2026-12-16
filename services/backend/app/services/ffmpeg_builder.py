@@ -183,6 +183,8 @@ def build_clip_ffmpeg_command(
     caption_overrides: list[dict[str, Any]] | None,
     render_options: dict[str, Any],
     audio_source: str | Path | None = None,
+    video_user_agent: str | None = None,
+    source_offset: float = 0.0,
 ) -> tuple[list[str], str]:
     """
     Build the exact FFmpeg command to cut, reframe, burn animated captions, add overlays/music,
@@ -207,6 +209,7 @@ def build_clip_ffmpeg_command(
 
     out_w, out_h = TARGET_DIMENSIONS.get((aspect_ratio, resolution), (1080, 1920))
     duration = max(1.0, round(end - start, 3))
+    seek_start = max(0.0, round(start - source_offset, 3))
 
     # 1. Generate animated .ass subtitles
     words = extract_clip_words(segments, start, end, caption_overrides)
@@ -235,7 +238,7 @@ def build_clip_ffmpeg_command(
             crop_w = int(round(src_h * target_ar))
             crop_w -= crop_w % 2
             if reframe_mode == "auto_track":
-                x_expr = compute_smooth_crop_x_expression(source_video, start, end, src_w, src_h, crop_w)
+                x_expr = compute_smooth_crop_x_expression(source_video, seek_start, seek_start + duration, src_w, src_h, crop_w)
             else:
                 x_expr = str(max(0, (src_w - crop_w) // 2))
             crop_filter = f"crop={crop_w}:{crop_h}:'{x_expr}':0"
@@ -293,8 +296,12 @@ def build_clip_ffmpeg_command(
 
     # 3. Audio filtergraph (-14 LUFS loudness normalization + optional auto-ducked bg music)
     is_remote_video = str(source_video).startswith(("http://", "https://"))
-    v_input_opts = ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"] if is_remote_video else []
-    inputs = [*v_input_opts, "-ss", f"{start:.3f}", "-t", f"{duration:.3f}", "-i", str(source_video)]
+    v_input_opts: list[str] = []
+    if is_remote_video:
+        v_input_opts.extend(["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"])
+        if video_user_agent:
+            v_input_opts.extend(["-user_agent", video_user_agent])
+    inputs = [*v_input_opts, "-ss", f"{seek_start:.3f}", "-t", f"{duration:.3f}", "-i", str(source_video)]
     audio_pad = "[0:a]"
     if audio_source is not None:
         inputs.extend(["-ss", f"{start:.3f}", "-t", f"{duration:.3f}", "-i", str(audio_source)])

@@ -150,9 +150,13 @@ def _cleanup_dir(path: Path) -> None:
     shutil.rmtree(path, ignore_errors=True)
 
 
-def _resolve_ytdlp_video_stream_url(source_url: str, max_h: int = 720) -> str:
+def _resolve_ytdlp_video_stream_url(
+    source_url: str,
+    max_h: int = 720,
+    player_clients: list[str] | None = None,
+) -> tuple[str, str | None]:
     clean_url = validate_external_media_url(source_url)
-    opts = {
+    opts: dict[str, Any] = {
         "format": (
             f"bestvideo[height<={max_h}][fps<=30][ext=mp4]/"
             f"bestvideo[height<={max_h}][ext=mp4]/"
@@ -165,11 +169,43 @@ def _resolve_ytdlp_video_stream_url(source_url: str, max_h: int = 720) -> str:
         "js_runtimes": {"node": {}},
         "remote_components": ["ejs:github"],
     }
+    if player_clients:
+        opts["extractor_args"] = {"youtube": {"player_client": player_clients}}
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(clean_url, download=False)
         if info and info.get("url"):
-            return str(info["url"])
+            ua = (info.get("http_headers") or {}).get("User-Agent")
+            return str(info["url"]), ua
     raise RuntimeError("Could not resolve video stream URL for clip rendering.")
+
+
+def _download_ytdlp_video_segment(source_url: str, start: float, end: float, work_dir: Path, max_h: int = 720) -> Path:
+    """Fallback slice downloader using yt-dlp download_ranges when direct FFmpeg HTTP seek is rejected."""
+    from yt_dlp.utils import download_range_func
+
+    clean_url = validate_external_media_url(source_url)
+    opts: dict[str, Any] = {
+        "format": (
+            f"bestvideo[height<={max_h}][fps<=30][ext=mp4]/"
+            f"bestvideo[height<={max_h}][ext=mp4]/"
+            f"best[height<={max_h}][ext=mp4]/best"
+        ),
+        "outtmpl": str(work_dir / "seg.%(ext)s"),
+        "download_ranges": download_range_func(None, [(max(0.0, start), end)]),
+        "force_keyframes_at_cuts": True,
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "source_address": "0.0.0.0",
+        "js_runtimes": {"node": {}},
+        "remote_components": ["ejs:github"],
+    }
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        ydl.download([clean_url])
+    for cand in work_dir.glob("seg.*"):
+        if not cand.name.endswith(".part"):
+            return cand
+    raise RuntimeError("yt-dlp segment download did not produce a video file.")
 
 
 @celery_app.task(bind=True, max_retries=2, default_retry_delay=10)
@@ -532,7 +568,10 @@ def analyze_task(self, project_id: str) -> str:
         if proj.source_s3_key and "/audio." in proj.source_s3_key and proj.source_url:
             try:
                 max_h = 720 if (effective_resolution == "720p" or (proj.duration and proj.duration > 300)) else 1080
-                render_options["_video_stream_url"] = _resolve_ytdlp_video_stream_url(proj.source_url, max_h=max_h)
+                s_url, s_ua = _resolve_ytdlp_video_stream_url(proj.source_url, max_h=max_h)
+                render_options["_video_stream_url"] = s_url
+                if s_ua:
+                    render_options["_video_user_agent"] = s_ua
             except Exception as exc:
                 logger.warning("Pre-resolving stream URL failed: %s", exc)
         caption_style = opts.get("caption_style") or {}
@@ -612,6 +651,7 @@ def render_clip_task(self, clip_id: str, single_rerender: bool = True) -> str:
         local_out = work_dir / f"{clip.id}.mp4"
         r_opts = dict(clip.render_options or {})
         audio_source: Path | None = None
+        video_ua: str | None = r_opts.get("_video_user_agent")
 
         if "/audio." in proj.source_s3_key:
             # Audio-first mode: seek directly to [clip.start, clip.end] on the remote video stream
@@ -623,7 +663,7 @@ def render_clip_task(self, clip_id: str, single_rerender: bool = True) -> str:
 
             stream_url = r_opts.get("_video_stream_url")
             if not stream_url and proj.source_url:
-                stream_url = _resolve_ytdlp_video_stream_url(proj.source_url, max_h=720)
+                stream_url, video_ua = _resolve_ytdlp_video_stream_url(proj.source_url, max_h=720)
             if not stream_url:
                 raise RuntimeError("Missing source video stream URL for segment render.")
             local_src: str | Path = stream_url
@@ -645,26 +685,48 @@ def render_clip_task(self, clip_id: str, single_rerender: bool = True) -> str:
             caption_overrides=clip.caption_overrides,
             render_options=r_opts,
             audio_source=audio_source,
+            video_user_agent=video_ua,
         )
 
         proc = subprocess.run(cmd, capture_output=True, text=True)
         if (proc.returncode != 0 or not local_out.exists()) and audio_source is not None and proj.source_url:
-            # Refresh expired YouTube stream URL once and retry
-            fresh_url = _resolve_ytdlp_video_stream_url(proj.source_url, max_h=720)
-            cmd, _ = build_clip_ffmpeg_command(
-                source_video=fresh_url,
-                output_mp4=local_out,
-                work_dir=work_dir,
-                start=clip.start,
-                end=clip.end,
-                segments=transcript.segments,
-                hook_text=clip.hook,
-                caption_style=clip.caption_style or {},
-                caption_overrides=clip.caption_overrides,
-                render_options=r_opts,
-                audio_source=audio_source,
-            )
-            proc = subprocess.run(cmd, capture_output=True, text=True)
+            # Fallback 1: refresh with web client URL + UA; Fallback 2: yt-dlp download_ranges local slice
+            try:
+                fresh_url, fresh_ua = _resolve_ytdlp_video_stream_url(proj.source_url, max_h=720, player_clients=["web"])
+                cmd, _ = build_clip_ffmpeg_command(
+                    source_video=fresh_url,
+                    output_mp4=local_out,
+                    work_dir=work_dir,
+                    start=clip.start,
+                    end=clip.end,
+                    segments=transcript.segments,
+                    hook_text=clip.hook,
+                    caption_style=clip.caption_style or {},
+                    caption_overrides=clip.caption_overrides,
+                    render_options=r_opts,
+                    audio_source=audio_source,
+                    video_user_agent=fresh_ua,
+                )
+                proc = subprocess.run(cmd, capture_output=True, text=True)
+            except Exception:
+                pass
+            if proc.returncode != 0 or not local_out.exists():
+                seg_file = _download_ytdlp_video_segment(proj.source_url, clip.start, clip.end, work_dir, max_h=720)
+                cmd, _ = build_clip_ffmpeg_command(
+                    source_video=seg_file,
+                    output_mp4=local_out,
+                    work_dir=work_dir,
+                    start=clip.start,
+                    end=clip.end,
+                    segments=transcript.segments,
+                    hook_text=clip.hook,
+                    caption_style=clip.caption_style or {},
+                    caption_overrides=clip.caption_overrides,
+                    render_options=r_opts,
+                    audio_source=audio_source,
+                    source_offset=clip.start,
+                )
+                proc = subprocess.run(cmd, capture_output=True, text=True)
         if proc.returncode != 0 or not local_out.exists():
             raise RuntimeError(f"FFmpeg render failed: {proc.stderr[-600:]}")
 
