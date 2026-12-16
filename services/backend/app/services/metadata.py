@@ -26,6 +26,8 @@ def _translate_ytdlp_error(msg: str) -> str:
         return "This video is unavailable or has been removed."
     if "429" in low or "too many requests" in low:
         return "The source platform temporarily rate-limited downloads. Please try again shortly."
+    if "getaddrinfo failed" in low or "failed to resolve" in low:
+        return "Temporary DNS error reaching the video CDN. Please click Retry Pipeline."
     return f"Could not inspect video URL: {msg[:240]}"
 
 
@@ -76,6 +78,7 @@ def fetch_video_metadata(raw_url: str) -> dict:
         "skip_download": True,
         "noplaylist": True,
         "socket_timeout": 20,
+        "source_address": "0.0.0.0",
         "js_runtimes": {"node": {}},
         "remote_components": ["ejs:github"],
     }

@@ -161,6 +161,7 @@ def _resolve_ytdlp_video_stream_url(source_url: str, max_h: int = 720) -> str:
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
+        "source_address": "0.0.0.0",
         "js_runtimes": {"node": {}},
         "remote_components": ["ejs:github"],
     }
@@ -230,7 +231,7 @@ def download_task(self, project_id: str) -> str:
 
         target_res = (proj.options or {}).get("resolution", "1080p")
         max_h = 720 if (target_res == "720p" or (proj.duration and proj.duration > 300)) else 1080
-        is_audio_first = bool(proj.duration and proj.duration > 180 and any(h in clean_url.lower() for h in ("youtube.com", "youtu.be")))
+        is_audio_first = any(h in clean_url.lower() for h in ("youtube.com", "youtu.be"))
         fmt_expr = (
             "bestaudio[ext=m4a]/bestaudio"
             if is_audio_first
@@ -246,25 +247,43 @@ def download_task(self, project_id: str) -> str:
             "noplaylist": True,
             "quiet": True,
             "no_warnings": True,
+            "source_address": "0.0.0.0",
             "js_runtimes": {"node": {}},
             "remote_components": ["ejs:github"],
             "concurrent_fragment_downloads": 8,
-            "retries": 5,
-            "fragment_retries": 5,
+            "retries": 6,
+            "fragment_retries": 6,
             "progress_hooks": [_ydl_progress_hook],
         }
         if not is_audio_first:
             ydl_opts["merge_output_format"] = "mp4"
 
         try:
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(clean_url, download=True)
-                if info:
-                    proj.title = proj.title if proj.title != "Untitled Video" else (info.get("title") or proj.title)
-                    proj.thumbnail = proj.thumbnail or info.get("thumbnail")
-                    proj.channel = proj.channel or info.get("uploader") or info.get("channel")
-                    if info.get("duration"):
-                        proj.duration = float(info["duration"])
+            info = None
+            last_ydl_exc: Exception | None = None
+            for attempt_clients in (None, ["android_vr", "web"]):
+                attempt_opts = dict(ydl_opts)
+                if attempt_clients:
+                    attempt_opts["extractor_args"] = {"youtube": {"player_client": attempt_clients}}
+                try:
+                    with yt_dlp.YoutubeDL(attempt_opts) as ydl:
+                        info = ydl.extract_info(clean_url, download=True)
+                    last_ydl_exc = None
+                    break
+                except Exception as exc_try:
+                    last_ydl_exc = exc_try
+                    err_low = str(exc_try).lower()
+                    if "getaddrinfo" not in err_low and "failed to resolve" not in err_low and "403" not in err_low:
+                        raise
+            if last_ydl_exc is not None:
+                raise last_ydl_exc
+
+            if info:
+                proj.title = proj.title if proj.title != "Untitled Video" else (info.get("title") or proj.title)
+                proj.thumbnail = proj.thumbnail or info.get("thumbnail")
+                proj.channel = proj.channel or info.get("uploader") or info.get("channel")
+                if info.get("duration"):
+                    proj.duration = float(info["duration"])
             merged_mp4 = work_dir / "source.mp4"
             if merged_mp4.exists():
                 local_video = merged_mp4
