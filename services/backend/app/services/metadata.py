@@ -76,6 +76,8 @@ def fetch_video_metadata(raw_url: str) -> dict:
         "skip_download": True,
         "noplaylist": True,
         "socket_timeout": 20,
+        "js_runtimes": {"node": {}},
+        "remote_components": ["ejs:github"],
     }
 
     info = None

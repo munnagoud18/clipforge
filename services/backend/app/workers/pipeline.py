@@ -150,6 +150,27 @@ def _cleanup_dir(path: Path) -> None:
     shutil.rmtree(path, ignore_errors=True)
 
 
+def _resolve_ytdlp_video_stream_url(source_url: str, max_h: int = 720) -> str:
+    clean_url = validate_external_media_url(source_url)
+    opts = {
+        "format": (
+            f"bestvideo[height<={max_h}][fps<=30][ext=mp4]/"
+            f"bestvideo[height<={max_h}][ext=mp4]/"
+            f"best[height<={max_h}][ext=mp4]/best"
+        ),
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "js_runtimes": {"node": {}},
+        "remote_components": ["ejs:github"],
+    }
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(clean_url, download=False)
+        if info and info.get("url"):
+            return str(info["url"])
+    raise RuntimeError("Could not resolve video stream URL for clip rendering.")
+
+
 @celery_app.task(bind=True, max_retries=2, default_retry_delay=10)
 def download_task(self, project_id: str) -> str:
     work_dir = Path(settings.temp_work_dir) / f"{project_id}_download"
@@ -208,24 +229,32 @@ def download_task(self, project_id: str) -> str:
                 _update_project(db, project_id, status="processing", stage="downloading", progress=24, message="Finalizing downloaded video stream...")
 
         target_res = (proj.options or {}).get("resolution", "1080p")
-        max_h = 720 if (target_res == "720p" or (proj.duration and proj.duration > 1800)) else 1080
-        ydl_opts = {
-            "format": (
+        max_h = 720 if (target_res == "720p" or (proj.duration and proj.duration > 300)) else 1080
+        is_audio_first = bool(proj.duration and proj.duration > 180 and any(h in clean_url.lower() for h in ("youtube.com", "youtu.be")))
+        fmt_expr = (
+            "bestaudio[ext=m4a]/bestaudio"
+            if is_audio_first
+            else (
                 f"bestvideo[height<={max_h}][fps<=30][ext=mp4]+bestaudio[ext=m4a]/"
                 f"bestvideo[height<={max_h}][ext=mp4]+bestaudio[ext=m4a]/"
                 f"best[height<={max_h}][ext=mp4]/best"
-            ),
-            "merge_output_format": "mp4",
+            )
+        )
+        ydl_opts = {
+            "format": fmt_expr,
             "outtmpl": dest_template,
             "noplaylist": True,
             "quiet": True,
             "no_warnings": True,
-            "http_chunk_size": 10 * 1024 * 1024,
+            "js_runtimes": {"node": {}},
+            "remote_components": ["ejs:github"],
             "concurrent_fragment_downloads": 8,
             "retries": 5,
             "fragment_retries": 5,
             "progress_hooks": [_ydl_progress_hook],
         }
+        if not is_audio_first:
+            ydl_opts["merge_output_format"] = "mp4"
 
         try:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -255,7 +284,7 @@ def download_task(self, project_id: str) -> str:
                 raise RuntimeError(_translate_ytdlp_error(str(ydl_exc))) from ydl_exc
 
         if not local_video or not local_video.exists():
-            raise RuntimeError("Download completed but video file was not found.")
+            raise RuntimeError("Download completed but media file was not found.")
 
         if proj.duration <= 0:
             proj.duration = _probe_duration(local_video)
@@ -263,8 +292,13 @@ def download_task(self, project_id: str) -> str:
         if proj.duration > settings.max_source_duration_seconds:
             raise RuntimeError("Source video exceeds the maximum allowed duration.")
 
-        s3_key = f"sources/{project_id}/source{local_video.suffix or '.mp4'}"
-        storage.upload_file(local_video, s3_key, content_type="video/mp4")
+        is_audio_only = local_video.suffix.lower() in (".m4a", ".webm", ".opus", ".mp3", ".aac") and is_audio_first
+        if is_audio_only:
+            s3_key = f"sources/{project_id}/audio{local_video.suffix}"
+            storage.upload_file(local_video, s3_key, content_type="audio/mp4")
+        else:
+            s3_key = f"sources/{project_id}/source{local_video.suffix or '.mp4'}"
+            storage.upload_file(local_video, s3_key, content_type="video/mp4")
         proj.source_s3_key = s3_key
         db.commit()
 
@@ -344,10 +378,15 @@ def transcribe_task(self, project_id: str) -> str:
         audio_peaks = detect_audio_peaks(wav_path)
         total_dur = max(1.0, float(proj.duration or 0.0))
 
-        if total_dur > 480 and settings.stt_provider == "faster-whisper":
+        has_llm_key = bool(
+            (settings.llm_provider == "openai" and settings.openai_api_key)
+            or (settings.llm_provider == "anthropic" and settings.anthropic_api_key)
+        )
+
+        if total_dur > 300 and settings.stt_provider == "faster-whisper":
             num_req = int((proj.options or {}).get("num_clips", 5))
-            num_win = min(10, max(5, num_req + 2))
-            windows = select_candidate_windows(wav_path, total_dur, num_windows=num_win, window_sec=75.0)
+            num_win = min(6, max(4, num_req))
+            windows = select_candidate_windows(wav_path, total_dur, num_windows=num_win, window_sec=60.0)
 
             def _win_progress(done_idx: int, tot_win: int) -> None:
                 pct = 32 + int((done_idx / max(1, tot_win)) * 18)
@@ -360,8 +399,11 @@ def transcribe_task(self, project_id: str) -> str:
                 )
 
             stt = transcribe_audio_windows(wav_path, windows, language=lang, progress_cb=_win_progress)
-            _update_project(db, project_id, stage="transcribing", progress=52, message="Detecting scene cuts in peak windows...")
-            scene_cuts = detect_scene_cuts(local_video, windows=windows)
+            if has_llm_key:
+                _update_project(db, project_id, stage="transcribing", progress=52, message="Detecting scene cuts in peak windows...")
+                scene_cuts = detect_scene_cuts(local_video, windows=windows)
+            else:
+                scene_cuts = []
         else:
             last_stt_emit = [0.0]
 
@@ -382,8 +424,7 @@ def transcribe_task(self, project_id: str) -> str:
                     )
 
             stt = transcribe_audio(wav_path, language=lang, progress_cb=_stt_progress)
-            _update_project(db, project_id, stage="transcribing", progress=52, message="Detecting scene cuts...")
-            scene_cuts = detect_scene_cuts(local_video)
+            scene_cuts = detect_scene_cuts(local_video) if has_llm_key else []
 
         t_row = Transcript(
             project_id=project_id,
@@ -469,6 +510,12 @@ def analyze_task(self, project_id: str) -> str:
             "bg_music_preset": opts.get("bg_music_preset", "none"),
             "resolution": effective_resolution,
         }
+        if proj.source_s3_key and "/audio." in proj.source_s3_key and proj.source_url:
+            try:
+                max_h = 720 if (effective_resolution == "720p" or (proj.duration and proj.duration > 300)) else 1080
+                render_options["_video_stream_url"] = _resolve_ytdlp_video_stream_url(proj.source_url, max_h=max_h)
+            except Exception as exc:
+                logger.warning("Pre-resolving stream URL failed: %s", exc)
         caption_style = opts.get("caption_style") or {}
 
         clip_ids: list[str] = []
@@ -544,7 +591,24 @@ def render_clip_task(self, clip_id: str, single_rerender: bool = True) -> str:
         work_dir = Path(settings.temp_work_dir) / f"{proj.id}_{clip.id}"
         work_dir.mkdir(parents=True, exist_ok=True)
         local_out = work_dir / f"{clip.id}.mp4"
-        if settings.local_mode:
+        r_opts = dict(clip.render_options or {})
+        audio_source: Path | None = None
+
+        if "/audio." in proj.source_s3_key:
+            # Audio-first mode: seek directly to [clip.start, clip.end] on the remote video stream
+            if settings.local_mode:
+                audio_source = storage._local_path(proj.source_s3_key)
+            else:
+                audio_source = work_dir / Path(proj.source_s3_key).name
+                storage.download_file(proj.source_s3_key, audio_source)
+
+            stream_url = r_opts.get("_video_stream_url")
+            if not stream_url and proj.source_url:
+                stream_url = _resolve_ytdlp_video_stream_url(proj.source_url, max_h=720)
+            if not stream_url:
+                raise RuntimeError("Missing source video stream URL for segment render.")
+            local_src: str | Path = stream_url
+        elif settings.local_mode:
             local_src = storage._local_path(proj.source_s3_key)
         else:
             local_src = work_dir / "source.mp4"
@@ -560,10 +624,28 @@ def render_clip_task(self, clip_id: str, single_rerender: bool = True) -> str:
             hook_text=clip.hook,
             caption_style=clip.caption_style or {},
             caption_overrides=clip.caption_overrides,
-            render_options=clip.render_options or {},
+            render_options=r_opts,
+            audio_source=audio_source,
         )
 
         proc = subprocess.run(cmd, capture_output=True, text=True)
+        if (proc.returncode != 0 or not local_out.exists()) and audio_source is not None and proj.source_url:
+            # Refresh expired YouTube stream URL once and retry
+            fresh_url = _resolve_ytdlp_video_stream_url(proj.source_url, max_h=720)
+            cmd, _ = build_clip_ffmpeg_command(
+                source_video=fresh_url,
+                output_mp4=local_out,
+                work_dir=work_dir,
+                start=clip.start,
+                end=clip.end,
+                segments=transcript.segments,
+                hook_text=clip.hook,
+                caption_style=clip.caption_style or {},
+                caption_overrides=clip.caption_overrides,
+                render_options=r_opts,
+                audio_source=audio_source,
+            )
+            proc = subprocess.run(cmd, capture_output=True, text=True)
         if proc.returncode != 0 or not local_out.exists():
             raise RuntimeError(f"FFmpeg render failed: {proc.stderr[-600:]}")
 

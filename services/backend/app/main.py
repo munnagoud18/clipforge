@@ -73,7 +73,7 @@ async def local_storage_put(key: str, request: Request):
     return {"stored": key, "size": len(body)}
 
 
-@app.get("/api/local-storage/{key:path}")
+@app.api_route("/api/local-storage/{key:path}", methods=["GET", "HEAD"])
 def local_storage_get(key: str, filename: str | None = Query(default=None)):
     if not settings.local_mode:
         raise HTTPException(status_code=404, detail="Not found")

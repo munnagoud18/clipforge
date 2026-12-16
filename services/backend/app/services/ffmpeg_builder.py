@@ -33,14 +33,16 @@ def probe_video_stream(video_path: str | Path) -> dict[str, Any]:
         "-show_streams",
         str(video_path),
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+    if res.returncode != 0:
+        return {"width": 1280, "height": 720, "has_audio": True}
     data = json.loads(res.stdout or "{}")
     streams = data.get("streams", [])
     v_stream = next((s for s in streams if s.get("codec_type") == "video"), {})
     a_stream = next((s for s in streams if s.get("codec_type") == "audio"), None)
     return {
-        "width": int(v_stream.get("width") or 1920),
-        "height": int(v_stream.get("height") or 1080),
+        "width": int(v_stream.get("width") or 1280),
+        "height": int(v_stream.get("height") or 720),
         "has_audio": a_stream is not None,
     }
 
@@ -180,18 +182,20 @@ def build_clip_ffmpeg_command(
     caption_style: dict[str, Any],
     caption_overrides: list[dict[str, Any]] | None,
     render_options: dict[str, Any],
+    audio_source: str | Path | None = None,
 ) -> tuple[list[str], str]:
     """
     Build the exact FFmpeg command to cut, reframe, burn animated captions, add overlays/music,
     normalize to -14 LUFS, and encode H.264 + AAC.
-    Returns (cmd_args, command_string_for_logging).
+    When `audio_source` is supplied (audio-first remote stream mode), input 0 is video stream
+    and input 1 is the local audio file.
     """
     work = Path(work_dir)
     work.mkdir(parents=True, exist_ok=True)
 
     probe = probe_video_stream(source_video)
     src_w, src_h = probe["width"], probe["height"]
-    has_audio = probe["has_audio"]
+    has_audio = True if audio_source is not None else probe["has_audio"]
 
     aspect_ratio = render_options.get("aspect_ratio", "9:16")
     resolution = render_options.get("resolution", "1080p")
@@ -213,10 +217,11 @@ def build_clip_ffmpeg_command(
     # 2. Build video filtergraph
     v_filters: list[str] = []
     if reframe_mode == "blur_letterbox":
+        # Blur at 270x480 then upscale bilinear -> ~50x faster than blurring 1080x1920 with identical look
         vf_reframe = (
             f"[0:v]split=2[bg][fg];"
-            f"[bg]scale={out_w}:{out_h}:force_original_aspect_ratio=increase,"
-            f"crop={out_w}:{out_h},boxblur=36:8[bg_blur];"
+            f"[bg]scale=270:480:force_original_aspect_ratio=increase,"
+            f"crop=270:480,boxblur=10:2,scale={out_w}:{out_h}:flags=bilinear[bg_blur];"
             f"[fg]scale={out_w}:{out_h}:force_original_aspect_ratio=decrease[fg_scaled];"
             f"[bg_blur][fg_scaled]overlay=(W-w)/2:(H-h)/2,setsar=1[v_base]"
         )
@@ -254,9 +259,11 @@ def build_clip_ffmpeg_command(
     extra_inputs: list[str] = []
 
     # Persistent top-third tilted purple hook banner (matching viral short-form layout)
+    next_input_idx = 2 if audio_source is not None else 1
     if intro_hook_overlay and hook_text.strip():
         banner_png = _generate_hook_banner_png(hook_text, out_w, out_h, work / "hook_banner.png")
-        banner_idx = 1
+        banner_idx = next_input_idx
+        next_input_idx += 1
         extra_inputs.extend(["-i", str(banner_png)])
         v_filters.append(
             f"{current_v}[{banner_idx}:v]overlay=(W-w)/2:{int(out_h * 0.13)}[v_hook]"
@@ -285,8 +292,15 @@ def build_clip_ffmpeg_command(
     v_filters[-1] = v_filters[-1].rsplit("[", 1)[0] + "[v_out]"
 
     # 3. Audio filtergraph (-14 LUFS loudness normalization + optional auto-ducked bg music)
-    inputs = ["-ss", f"{start:.3f}", "-t", f"{duration:.3f}", "-i", str(source_video), *extra_inputs]
-    music_input_idx = 1 + (len(extra_inputs) // 2)
+    is_remote_video = str(source_video).startswith(("http://", "https://"))
+    v_input_opts = ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"] if is_remote_video else []
+    inputs = [*v_input_opts, "-ss", f"{start:.3f}", "-t", f"{duration:.3f}", "-i", str(source_video)]
+    audio_pad = "[0:a]"
+    if audio_source is not None:
+        inputs.extend(["-ss", f"{start:.3f}", "-t", f"{duration:.3f}", "-i", str(audio_source)])
+        audio_pad = "[1:a]"
+    inputs.extend(extra_inputs)
+    music_input_idx = next_input_idx
     a_filters: list[str] = []
     audio_map = []
 
@@ -294,12 +308,12 @@ def build_clip_ffmpeg_command(
         if bg_music_preset and bg_music_preset != "none":
             music_path = _generate_bg_music_bed(bg_music_preset, duration, work / "bg_music.wav")
             inputs.extend(["-i", str(music_path)])
-            a_filters.append("[0:a]loudnorm=I=-14:TP=-1.5:LRA=11[voice]")
+            a_filters.append(f"{audio_pad}loudnorm=I=-14:TP=-1.5:LRA=11[voice]")
             a_filters.append(f"[{music_input_idx}:a]volume=0.35[music]")
             a_filters.append("[music][voice]sidechaincompress=threshold=0.02:ratio=6:attack=50:release=300[ducked]")
             a_filters.append("[voice][ducked]amix=inputs=2:duration=first:dropout_transition=2[a_out]")
         else:
-            a_filters.append("[0:a]loudnorm=I=-14:TP=-1.5:LRA=11[a_out]")
+            a_filters.append(f"{audio_pad}loudnorm=I=-14:TP=-1.5:LRA=11[a_out]")
         audio_map = ["-map", "[a_out]", "-c:a", "aac", "-b:a", "192k", "-ar", "48000"]
 
     filter_complex = ";".join(v_filters + a_filters)
@@ -312,12 +326,14 @@ def build_clip_ffmpeg_command(
         "-map",
         "[v_out]",
         *audio_map,
+        "-r",
+        "30",
         "-c:v",
         "libx264",
         "-preset",
-        "veryfast",
+        "superfast",
         "-crf",
-        "21",
+        "22",
         "-threads",
         "0",
         "-pix_fmt",
