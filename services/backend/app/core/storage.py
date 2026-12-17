@@ -74,7 +74,7 @@ class StorageBackend:
 
     def generate_presigned_get(self, key: str, expires_in: int = 3600, filename: Optional[str] = None) -> str:
         if self.settings.local_mode:
-            base = f"{self.settings.next_public_api_url}/api/local-storage/{quote(key.lstrip('/'))}"
+            base = f"/backend/api/local-storage/{quote(key.lstrip('/'))}"
             return f"{base}?filename={quote(filename)}" if filename else base
         params: dict[str, str] = {"Bucket": self.settings.s3_bucket, "Key": key}
         if filename:
@@ -83,7 +83,7 @@ class StorageBackend:
 
     def generate_presigned_put(self, key: str, content_type: str = "video/mp4", expires_in: int = 3600) -> str:
         if self.settings.local_mode:
-            return f"{self.settings.next_public_api_url}/api/local-storage/{quote(key.lstrip('/'))}"
+            return f"/backend/api/local-storage/{quote(key.lstrip('/'))}"
         return self.public_client.generate_presigned_url(
             "put_object",
             Params={"Bucket": self.settings.s3_bucket, "Key": key, "ContentType": content_type},

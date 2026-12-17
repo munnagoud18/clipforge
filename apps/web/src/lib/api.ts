@@ -8,7 +8,8 @@ import type {
   VideoMetadata,
 } from "./types";
 
-export const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+export const API_BASE =
+  process.env.NEXT_PUBLIC_API_URL || (typeof window !== "undefined" ? "/backend" : "http://127.0.0.1:8000");
 
 async function getAuthHeaders(): Promise<Record<string, string>> {
   const session = await getSession();
