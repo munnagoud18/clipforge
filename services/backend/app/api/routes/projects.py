@@ -4,16 +4,16 @@ import uuid
 from pathlib import Path
 
 import redis.asyncio as aioredis
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
 from app.api.deps import check_user_quota, get_current_user
 from app.core.config import get_settings
-from app.core.db import get_db
+from app.core.db import SessionLocal, get_db
 from app.core.events import channel_name, subscribe_local_events, unsubscribe_local_events
 from app.core.rate_limit import rate_limit
-from app.core.security import ALLOWED_VIDEO_EXTENSIONS, ALLOWED_VIDEO_MIME_PREFIXES, UnsafeURLError, validate_external_media_url
+from app.core.security import ALLOWED_VIDEO_EXTENSIONS, ALLOWED_VIDEO_MIME_PREFIXES, UnsafeURLError, decode_access_token, validate_external_media_url
 from app.core.storage import storage
 from app.models import AnalyticsEvent, Clip, Job, Project, User
 from app.schemas import (
@@ -283,26 +283,43 @@ def delete_project(
 @router.get("/projects/{project_id}/events")
 async def project_events_sse(
     project_id: str,
-    user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    token: str | None = Query(default=None),
+    authorization: str | None = Header(default=None),
 ):
-    proj = db.query(Project).filter(Project.id == project_id, Project.user_id == user.id).first()
-    if not proj:
-        raise HTTPException(status_code=404, detail="Project not found.")
+    raw_token = None
+    if authorization and authorization.lower().startswith("bearer "):
+        raw_token = authorization.split(" ", 1)[1].strip()
+    elif token:
+        raw_token = token.strip()
 
-    initial_snapshot = {
-        "type": "snapshot",
-        "project_id": proj.id,
-        "stage": proj.current_stage,
-        "progress": proj.progress,
-        "status": proj.status,
-        "error": proj.error_message,
-        "message": f"Current stage: {proj.current_stage}",
-    }
+    if not raw_token:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required.")
+    try:
+        user_id = decode_access_token(raw_token).get("sub")
+        if not user_id:
+            raise ValueError("Missing subject")
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired token.") from exc
+
+    # Close the DB session immediately before opening the long-lived SSE stream
+    with SessionLocal() as db:
+        proj = db.query(Project).filter(Project.id == project_id, Project.user_id == user_id).first()
+        if not proj:
+            raise HTTPException(status_code=404, detail="Project not found.")
+        proj_status = proj.status
+        initial_snapshot = {
+            "type": "snapshot",
+            "project_id": proj.id,
+            "stage": proj.current_stage,
+            "progress": proj.progress,
+            "status": proj.status,
+            "error": proj.error_message,
+            "message": f"Current stage: {proj.current_stage}",
+        }
 
     async def event_stream():
         yield f"data: {json.dumps(initial_snapshot)}\n\n"
-        if proj.status in ("completed", "failed"):
+        if proj_status in ("completed", "failed"):
             return
 
         if settings.local_mode:

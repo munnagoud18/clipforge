@@ -21,6 +21,7 @@ async function proxy(request: NextRequest, context: { params: Promise<{ path: st
     method: request.method,
     headers: forwardHeaders,
     redirect: "manual",
+    signal: request.signal,
   };
   if (hasBody && request.body) {
     init.body = request.body;
